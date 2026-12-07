@@ -5,13 +5,18 @@ local watchingClosest = false
 local preferenceKey = 'nearby_shifting_enabled'
 local preference = GetResourceKvpInt(preferenceKey)
 local persistentEnabled = preference ~= -1
+local motorcycleClass = 8
+local shiftRadius = 250.0
 
 local function log(message)
     print('[npc_shifting_manualtransmission_fivem] ' .. message)
 end
 
 local function npcDriver(vehicle)
-    if vehicle == 0 or not DoesEntityExist(vehicle) or not IsThisModelACar(GetEntityModel(vehicle)) then
+    if vehicle == 0 or not DoesEntityExist(vehicle) then
+        return 0
+    end
+    if not IsThisModelACar(GetEntityModel(vehicle)) and GetVehicleClass(vehicle) ~= motorcycleClass then
         return 0
     end
     local driver = GetPedInVehicleSeat(vehicle, -1)
@@ -37,11 +42,11 @@ local function findTarget()
     end
 
     local position = GetEntityCoords(player)
-    local nearest, distance = 0, 35.0
+    local nearest, distance = 0, shiftRadius
     for _, vehicle in ipairs(GetGamePool('CVehicle')) do
         if npcDriver(vehicle) ~= 0 and hasControl(vehicle) and GetEntitySpeed(vehicle) >= 3.0 then
             local candidateDistance = #(GetEntityCoords(vehicle) - position)
-            if candidateDistance < distance then
+            if candidateDistance <= distance then
                 nearest, distance = vehicle, candidateDistance
             end
         end
@@ -57,7 +62,7 @@ end
 local function runProbe(writeGear)
     local vehicle = findTarget()
     if vehicle == 0 then
-        log('No moving NPC car under local control within 35 m. Follow a car or ride as a passenger.')
+        log(('No moving NPC car or motorcycle under local control within %g m.'):format(shiftRadius))
         return
     end
     local driver = npcDriver(vehicle)
@@ -143,7 +148,7 @@ end
 local function runAutomatic()
     local vehicle = findTarget()
     if vehicle == 0 or not hasControl(vehicle) then
-        log('No eligible NPC car under local control.')
+        log('No eligible NPC car or motorcycle under local control.')
         return
     end
 
@@ -157,8 +162,8 @@ local function runAutomatic()
             log('Automatic test ended because the driver, vehicle, or local control changed.')
             return
         end
-        if #(GetEntityCoords(vehicle) - GetEntityCoords(PlayerPedId())) > 35.0 then
-            log('Automatic test ended because the car left the 35 m test range.')
+        if #(GetEntityCoords(vehicle) - GetEntityCoords(PlayerPedId())) > shiftRadius then
+            log(('Automatic test ended because the vehicle left the %g m test range.'):format(shiftRadius))
             return
         end
 
@@ -217,7 +222,8 @@ local function updateTrafficCruise()
     local raceCar = getRaceCar()
     for _, vehicle in ipairs(GetGamePool('CVehicle')) do
         local vehiclePosition = GetEntityCoords(vehicle)
-        if vehicle ~= skitchCar and vehicle ~= raceCar and #(vehiclePosition - position) <= 120.0 then
+        if vehicle ~= skitchCar and vehicle ~= raceCar and #(vehiclePosition - position) <= 120.0
+            and IsThisModelACar(GetEntityModel(vehicle)) then
             local driver = npcDriver(vehicle)
             if driver ~= 0 and hasControl(vehicle) and hasControl(driver)
                 and isAmbientTraffic(vehicle) and isAmbientTraffic(driver)
@@ -241,13 +247,13 @@ CreateThread(function()
     end
 end)
 
-local function selectNearbyCars(player, position, previous, now)
+local function selectNearbyVehicles(player, position, previous, now)
     local candidates = {}
     local priority = getPriorityCar(player)
-    local requestVehicle, requestDistance = 0, 35.0
+    local requestVehicle, requestDistance = 0, shiftRadius
     for _, vehicle in ipairs(GetGamePool('CVehicle')) do
         local distance = #(GetEntityCoords(vehicle) - position)
-        if distance <= 35.0 then
+        if distance <= shiftRadius then
             local driver = npcDriver(vehicle)
             if driver ~= 0 then
                 if hasControl(vehicle) then
@@ -256,7 +262,7 @@ local function selectNearbyCars(player, position, previous, now)
                     }
                 elseif vehicle == priority then
                     requestVehicle, requestDistance = vehicle, -1
-                elseif distance < requestDistance and GetEntitySpeed(vehicle) >= 3.0 then
+                elseif distance <= requestDistance and GetEntitySpeed(vehicle) >= 3.0 then
                     local population = GetEntityPopulationType(vehicle)
                     if population >= 1 and population <= 5 then
                         requestVehicle, requestDistance = vehicle, distance
@@ -295,7 +301,7 @@ local function runNearbyAutomatic(persistent)
         downshiftRatio = 0, gearUnavailable = 0, cooldown = 0
     }
     if not persistent then
-        log('Nearby automatic test started, up to 8 NPC cars within 35 m for 60 seconds.')
+        log(('Nearby automatic test started, up to 8 NPC vehicles within %g m for 60 seconds.'):format(shiftRadius))
     end
 
     while autoActive and (persistent or GetGameTimer() - started < 60000) do
@@ -304,7 +310,7 @@ local function runNearbyAutomatic(persistent)
         local position = GetEntityCoords(player)
         if now >= nextScan then
             local count
-            selected, count = selectNearbyCars(player, position, selected, now)
+            selected, count = selectNearbyVehicles(player, position, selected, now)
             nearbySamples = {}
             peakCount = math.max(peakCount, count)
             nextScan = now + 1000
@@ -312,7 +318,7 @@ local function runNearbyAutomatic(persistent)
 
         for vehicle, state in pairs(selected) do
             if npcDriver(vehicle) ~= state.driver or not hasControl(vehicle)
-                or #(GetEntityCoords(vehicle) - position) > 35.0 then
+                or #(GetEntityCoords(vehicle) - position) > shiftRadius then
                 selected[vehicle] = nil
                 nearbySamples[vehicle] = nil
             else
@@ -329,7 +335,7 @@ local function runNearbyAutomatic(persistent)
     end
     nearbySamples = {}
     if persistent then return end
-    log(('Nearby automatic test finished. Peak eligible cars=%d. Tracked cars=%d. Shifts=%d.'):format(
+    log(('Nearby automatic test finished. Peak eligible vehicles=%d. Tracked vehicles=%d. Shifts=%d.'):format(
         peakCount, trackedCount, outcomes.shift))
     log(('Sample outcomes: hold=%d topGear=%d firstGearSpeed=%d downshiftRatio=%d gearUnavailable=%d cooldown=%d'):format(
         outcomes.hold, outcomes.topGear, outcomes.firstGearSpeed, outcomes.downshiftRatio,
@@ -428,7 +434,7 @@ RegisterCommand('npcgearclosest', function()
     watchingClosest = true
     CreateThread(function()
         local position = GetEntityCoords(PlayerPedId())
-        local vehicle, distance = 0, 35.0
+        local vehicle, distance = 0, shiftRadius
         for _, candidate in ipairs(GetGamePool('CVehicle')) do
             if npcDriver(candidate) ~= 0 then
                 local candidateDistance = #(GetEntityCoords(candidate) - position)
@@ -438,7 +444,7 @@ RegisterCommand('npcgearclosest', function()
             end
         end
         if vehicle == 0 then
-            log('Closest check: no NPC-driven car within 35 m.')
+            log(('Closest check: no NPC-driven car or motorcycle within %g m.'):format(shiftRadius))
         else
             local driver = npcDriver(vehicle)
             for index = 1, 10 do
